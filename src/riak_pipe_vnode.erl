@@ -56,6 +56,10 @@
 -include("riak_pipe_log.hrl").
 -include("riak_pipe_debug.hrl").
 
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+-endif.
+
 -ifdef(namespaced_types).
 -type riak_pipe_vnode_queue() :: queue:queue().
 -else.
@@ -1310,3 +1314,74 @@ archive_internal(#cmd_archive{fitting=F, archive=A},
     end,
     {noreply, State#state{workers_archiving=NewArchiving,
                           handoff=Handoff#handoff{acc=NewAcc}}}.
+
+-ifdef(TEST).
+
+safe_handoff_decode_rejects_new_archive_atom_test() ->
+    % test that safe decoding rejects new atoms
+    Fitting = #fitting{pid=self(), ref=make_ref(), chashfun=follow},
+    OldArchive = old_archive_atom1, % <- existing atom
+    OldAtom = atom_to_binary(OldArchive),
+    Value = {queue:new(), queue:new(), OldArchive},
+    Binary = encode_handoff_item(Fitting, Value),
+    ?assertMatch(#worker_handoff{archive=OldArchive},
+                 binary_to_term(Binary, [safe])),
+
+    % can't use atom_to_binary/1 because it would create an existing atom
+    NewAtom = fresh_atom_bytes(byte_size(OldAtom)), % <- non-existing atom
+    UnsafeBinary = binary:replace(Binary, OldAtom, NewAtom),
+    ?assertError(badarg, binary_to_term(UnsafeBinary, [safe])), % rejencted
+    ?assertMatch(#worker_handoff{archive=NewArchive}
+                 when is_atom(NewArchive),
+                 binary_to_term(UnsafeBinary)).
+
+safe_handoff_decode_rejects_new_external_fun_atoms_test() ->
+    % same sort of test, but for external fun atoms instead
+    % not sure we need this one too and may be too complicated
+    Fitting = #fitting{pid=self(), ref=make_ref(), chashfun=follow},
+    Queue = queue:in({fun erlang:node/0, []}, queue:new()),
+    Value = {Queue, queue:new(), undefined},
+    Binary = encode_handoff_item(Fitting, Value),
+    ?assertMatch(#worker_handoff{queue=Queue},
+                 binary_to_term(Binary, [safe])),
+
+    NewModule = fresh_atom_bytes(byte_size(<<"erlang">>)),
+    NewFunction = fresh_atom_bytes(byte_size(<<"node">>)),
+    OldExternalFun = external_fun_bytes(<<"erlang">>, <<"node">>, 0),
+    NewExternalFun =
+        external_fun_bytes(NewModule, NewFunction, 0),
+    UnsafeBinary = binary:replace(Binary, OldExternalFun, NewExternalFun),
+    ?assertError(badarg, binary_to_term(UnsafeBinary, [safe])),
+    #worker_handoff{queue=UnsafeQueue} = binary_to_term(UnsafeBinary),
+    ?assertMatch([{UnsafeFun, []}] when is_function(UnsafeFun, 0),
+                 queue:to_list(UnsafeQueue)).
+
+%% Generate raw atom-name bytes without calling atom_to_binary/1 or
+%% list_to_atom/1.  That matters because creating a candidate atom first
+%% would make it existing, and binary_to_term(..., [safe]) would accept it.
+fresh_atom_bytes(Length) ->
+    Number = integer_to_binary(
+               erlang:unique_integer([positive]) rem power(36, Length), 36),
+    PaddingLength = Length - byte_size(Number),
+    Candidate =
+        <<(binary:copy(<<"x">>, PaddingLength))/binary, Number/binary>>,
+    case catch binary_to_existing_atom(Candidate) of
+        {'EXIT', {badarg, _}} ->
+            Candidate;
+        _ExistingAtom ->
+            fresh_atom_bytes(Length)
+    end.
+
+external_fun_bytes(Module, Function, Arity) ->
+    <<113,
+      119, (byte_size(Module)), Module/binary,
+      119, (byte_size(Function)), Function/binary,
+      97, Arity>>.
+
+%% math:pow/2 returns a float; these tests need exact integer exponentiation.
+power(_Base, 0) ->
+    1;
+power(Base, Power) ->
+    Base * power(Base, Power - 1).
+
+-endif.
