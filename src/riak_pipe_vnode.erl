@@ -204,7 +204,7 @@ init([Partition]) ->
         validate_or_exit(
             application:get_env(riak_pipe, handoff_decode, safe),
             fun(X) ->lists:member(X, [legacy, safe]) end,
-            "riak_pipe.open_decode must be legacy or safe - default safe"
+            "riak_pipe.handoff_decode must be legacy or safe - default safe"
         ),
     {ok, WorkerSup} = riak_pipe_vnode_worker_sup:start_link(Partition, self()),
     {
