@@ -113,14 +113,19 @@
                   acc :: term(),
                   sender :: sender()}).
 
--record(state, {partition :: partition(),
-                worker_sup :: pid(),
-                workers :: [#worker{}],
-                worker_limit :: pos_integer(),
-                worker_q_limit :: pos_integer(),
-                workers_archiving :: [#worker{}],
-                handoff :: undefined | starting | cancelled | finished
-                         | resize | #handoff{}}).
+-record(state,
+    {
+        partition :: partition(),
+        worker_sup :: pid(),
+        workers :: [#worker{}],
+        worker_limit :: pos_integer(),
+        worker_q_limit :: pos_integer(),
+        workers_archiving :: [#worker{}],
+        handoff_decode = safe :: safe | legacy,
+        handoff ::
+            undefined | starting | cancelled | finished | resize | #handoff{}
+    }
+).
 
 -opaque state() :: #state{}.
 -export_type([state/0]).
@@ -177,25 +182,43 @@ validate_or_exit(Thing, Validator, Msg) ->
 %%</dd></dl>
 -spec init([partition()]) -> {ok, state()}.
 init([Partition]) ->
-    WL = validate_or_exit(app_helper:get_env(riak_pipe, worker_limit,
-                                             ?DEFAULT_WORKER_LIMIT),
-                          fun(X) -> is_integer(X) andalso (X > 0) end,
-                          "riak_pipe.worker_limit must be"
-                          " an integer greater than zero"),
-    WQL = validate_or_exit(app_helper:get_env(riak_pipe, worker_queue_limit,
-                                              ?DEFAULT_WORKER_Q_LIMIT),
-                           fun(X) -> is_integer(X) andalso (X > 0) end,
-                           "riak_pipe.worker_queue_limit must be"
-                           " an integer greater than zero"),
+    WL =
+        validate_or_exit(
+            app_helper:get_env(riak_pipe, worker_limit, ?DEFAULT_WORKER_LIMIT),
+            fun(X) -> is_integer(X) andalso (X > 0) end,
+            "riak_pipe.worker_limit must be"
+            " an integer greater than zero"
+        ),
+    WQL =
+        validate_or_exit(
+            app_helper:get_env(
+                riak_pipe,
+                worker_queue_limit,
+                ?DEFAULT_WORKER_Q_LIMIT
+            ),
+            fun(X) -> is_integer(X) andalso (X > 0) end,
+            "riak_pipe.worker_queue_limit must be"
+            " an integer greater than zero"
+        ),
+    DM =
+        validate_or_exit(
+            application:get_env(riak_pipe, handoff_decode, safe),
+            fun(X) ->lists:member(X, [legacy, safe]) end,
+            "riak_pipe.handoff_decode must be legacy or safe - default safe"
+        ),
     {ok, WorkerSup} = riak_pipe_vnode_worker_sup:start_link(Partition, self()),
-    {ok, #state{
-       partition=Partition,
-       worker_sup=WorkerSup,
-       workers=[],
-       worker_limit=WL,
-       worker_q_limit=WQL,
-       workers_archiving=[]
-      }}.
+    {
+        ok, 
+        #state{
+            partition=Partition,
+            worker_sup=WorkerSup,
+            workers=[],
+            worker_limit=WL,
+            worker_q_limit=WQL,
+            workers_archiving=[],
+            handoff_decode = DM
+        }
+    }.
 
 %% @doc Get hash value in a range owned by any local vnode.  Used to
 %%      semi-randomly choose a local vnode if the spec for the head
@@ -594,16 +617,30 @@ handoff_finished(_TargetNode, #state{workers=[]}=State) ->
 -spec handle_handoff_data(binary(), state()) ->
          {reply, ok | {error, term()}, state()}.
 handle_handoff_data(Data, State) ->
-    #worker_handoff{fitting=Fitting,
-                    queue=Queue,
-                    blocking=Blocking,
-                    archive=Archive} = binary_to_term(Data),
-    case worker_for(Fitting, false, State) of
-        {ok, Worker} ->
-            NewWorker = handoff_worker(Worker, Queue, Blocking, Archive),
-            {reply, ok, replace_worker(NewWorker, State)};
-        Error ->
-            {reply, {error, Error}, State}
+    try
+        #worker_handoff{
+            fitting=Fitting,
+            queue=Queue,
+            blocking=Blocking,
+            archive=Archive
+        } =
+            case {State#state.handoff_decode, Data} of
+                {legacy, Data} when is_binary(Data) ->
+                    binary_to_term(Data);
+                {safe, <<131:8/integer, 104:8/integer, _Rest/binary>>} ->
+                    binary_to_term(Data, [safe])
+            end,
+        case worker_for(Fitting, false, State) of
+            {ok, Worker} ->
+                NewWorker = handoff_worker(Worker, Queue, Blocking, Archive),
+                {reply, ok, replace_worker(NewWorker, State)};
+            Error ->
+                {reply, {error, Error}, State}
+        end
+    catch
+        _ : Reason ->
+            ?LOG_WARNING("Decode exception ~0p", [Reason]),
+            {reply, {error, decode_exception}, State}
     end.
 
 %% @doc Produce a binary representing the worker data to handoff.
